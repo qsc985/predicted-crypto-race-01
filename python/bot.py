@@ -103,17 +103,20 @@ def place_clip(api_key, commit8, counter, side, clip_usd):
     """Place one marketable-limit clip; return True when accepted."""
     spot = coinbase_spot()
     qty = round(clip_usd / spot, 6)
+    # BTC-USD is priced in steps of 0.1 on predicted.gg; a limit price
+    # off that grid is refused with 422 price_increment, so snap the
+    # through-touch price onto the 0.1 grid before sending.
     if side == "buy":
-        limit_price = round(spot * (1 + THROUGH_TOUCH), 2)
+        limit_price = round(spot * (1 + THROUGH_TOUCH) * 10) / 10
     else:
-        limit_price = round(spot * (1 - THROUGH_TOUCH), 2)
+        limit_price = round(spot * (1 - THROUGH_TOUCH) * 10) / 10
     tag = f"mf1.{commit8}.{counter}"
     payload = {
         "symbol": SYMBOL,
         "side": side,
         "type": "limit",
         "qty": f"{qty:.6f}",
-        "limit_price": f"{limit_price:.2f}",
+        "limit_price": f"{limit_price:.1f}",
         "time_in_force": "gtc",
         "asset_class": "crypto",
         "client_order_id": tag,
@@ -131,7 +134,7 @@ def place_clip(api_key, commit8, counter, side, clip_usd):
     order = result.get("order", result)
     status = str(order.get("status", "")).lower()
     log(f"clip {tag} {side} qty={qty:.6f} spot={spot:.2f} "
-        f"limit={limit_price:.2f} -> id={order.get('id')} "
+        f"limit={limit_price:.1f} -> id={order.get('id')} "
         f"status={status or 'unknown'}")
     return status in ACCEPTED_STATES or bool(order.get("id"))
 
