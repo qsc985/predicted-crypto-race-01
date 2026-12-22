@@ -1,45 +1,65 @@
-#!/usr/bin/env python3
-"""Calm Harbor Crypto: low-variance live bot for predicted-crypto-race-01.
+"""Live trading bot for Calm Harbor Crypto (predicted-crypto-race-01).
 
-MPPM(gamma=10) punishes variance hard, so sizing stays deliberately
-small relative to paper equity:
+The race scores annualized MPPM with gamma=10, so variance is punished
+hard and the winning shape is small, steady exposure rather than big
+directional bets. This bot therefore keeps a modest BTC-USD core long
+and, when asked, works a burst of small alternating sell/buy clips
+around that core: each pair of clips leaves net exposure roughly where
+it started, while every clip is a real tagged order inside the race
+window.
 
-  - Build a modest core long in BTC-USD (about $2,200) in clips of
-    roughly $550 each, priced as marketable limits off Coinbase spot
-    (predicted.gg itself serves no quotes).
-  - Once the core is in place, alternate small sell/buy clips around
-    it so window fills accumulate while net exposure stays near core.
-  - Every race order carries client_order_id mf1.<commit8>.<n> with a
-    monotonically increasing counter persisted in logs/state.json.
-  - Fast cadence only until the fill target is reached, then a slow
-    heartbeat cadence until shortly before the deadline; the core is
-    held, never levered, and no other asset class is touched.
+Mechanics:
+  * Spot reference comes from Coinbase public REST (predicted.gg does
+    not serve quotes). Orders go to predicted.gg as marketable limits:
+    buys priced 0.3% through the touch, sells 0.3% through the other
+    way, so they fill immediately at the venue quote instead of
+    resting. Crypto asset class only, no leverage.
+  * Every order carries client_order_id "mf1.<commit8>.<n>" so the
+    checker can attribute fills to this exact committed code.
+  * Burst mode (BURST_ORDERS=N) places N alternating clips of about
+    CLIP_USD dollars, starting on START_SIDE, one every INTERVAL_SEC
+    seconds, then drops into a slow heartbeat that just logs spot and
+    position until UNTIL_ISO. With BURST_ORDERS unset the bot only
+    heartbeats and holds the core.
 
-Env: CT_API_KEY, COMMIT8. Optional: CORE_USD, CLIP_USD, TARGET_FILLS,
-FAST_INTERVAL_SEC, SLOW_INTERVAL_SEC, UNTIL_ISO, STATE_FILE,
-PREDICTED_API_URL.
+Environment:
+    CT_API_KEY     predicted.gg API key (Bearer token, never committed)
+    COMMIT8        first 8 chars of the committed git SHA (order tag)
+    BURST_ORDERS   clips to place before holding (default 0)
+    CLIP_USD       approximate notional per clip (default 60)
+    INTERVAL_SEC   pause between clips (default 3)
+    START_SIDE     first clip side, "sell" or "buy" (default sell)
+    START_N        first tag counter value (default 1)
+    UNTIL_ISO      stop heartbeat at this UTC time
+                   (default 2026-12-23T11:30Z, just before race end)
+    HEARTBEAT_SEC  heartbeat log cadence (default 900)
 """
 
+import http.client
 import json
 import os
-import subprocess
+import signal
+import sys
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 
-UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130 Safari/537.36"
-API = os.environ.get("PREDICTED_API_URL", "https://api.predicted.gg")
+API_BASE = "https://api.predicted.gg/v1"
+COINBASE_SPOT = "https://api.coinbase.com/v2/prices/BTC-USD/spot"
 SYMBOL = "BTC-USD"
-ASSET_CLASS = "crypto"
-CORE_USD = float(os.environ.get("CORE_USD", "2200"))
-CLIP_USD = float(os.environ.get("CLIP_USD", "550"))
-TARGET_FILLS = int(os.environ.get("TARGET_FILLS", "16"))
-FAST_INTERVAL_SEC = int(os.environ.get("FAST_INTERVAL_SEC", "25"))
-SLOW_INTERVAL_SEC = int(os.environ.get("SLOW_INTERVAL_SEC", "900"))
-UNTIL = os.environ.get("UNTIL_ISO", "2026-12-23T11:30:00Z")
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-STATE_FILE = os.environ.get(
-    "STATE_FILE", os.path.join(REPO_ROOT, "logs", "state.json")
-)
+THROUGH_TOUCH = 0.003  # 0.3% marketable offset so clips fill at once
+USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+              "Chrome/120 Safari/537.36")
+ACCEPTED_STATES = {"accepted", "filled", "partially_filled", "open",
+                   "new", "pending_new", "working"}
+
+_running = True
+
+
+def _stop(signum, frame):  # noqa: ARG001 - signal handler signature
+    global _running
+    _running = False
 
 
 def log(message):
@@ -47,114 +67,158 @@ def log(message):
     print(f"[{stamp}] {message}", flush=True)
 
 
-def curl_json(url, api_key=None, payload=None):
-    cmd = ["curl", "-s", "-A", UA]
+def http_json(url, api_key=None, payload=None, timeout=30):
+    """GET (payload None) or POST JSON; tolerate truncated bodies."""
+    headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
+    data = None
     if api_key:
-        cmd += ["-H", "Authorization: Bearer " + api_key]
+        headers["Authorization"] = "Bearer " + api_key
     if payload is not None:
-        cmd += ["-X", "POST", "-H", "Content-Type: application/json",
-                "-d", json.dumps(payload)]
-    cmd.append(url)
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, headers=headers,
+                                     method="POST" if data else "GET")
     try:
-        return json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        log(f"non-json response from {url}: {proc.stdout[:200]}")
-        return {}
+        with urllib.request.urlopen(request, timeout=timeout) as resp:
+            raw = resp.read()
+    except http.client.IncompleteRead as truncated:
+        raw = truncated.partial
+    return json.loads(raw.decode("utf-8"))
 
 
-def spot_price():
-    data = curl_json("https://api.coinbase.com/v2/prices/BTC-USD/spot")
-    return float(data["data"]["amount"])
+def coinbase_spot(retries=4):
+    """Current BTC-USD spot from Coinbase, retrying transient errors."""
+    last_error = None
+    for attempt in range(retries):
+        try:
+            body = http_json(COINBASE_SPOT, timeout=15)
+            return float(body["data"]["amount"])
+        except Exception as error:  # network, JSON shape, HTTP status
+            last_error = error
+            time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"Coinbase spot unavailable: {last_error}")
 
 
-def load_state():
-    if os.path.isfile(STATE_FILE):
-        with open(STATE_FILE, encoding="utf-8") as fh:
-            return json.load(fh)
-    return {"n": 0, "last_side": "sell"}
-
-
-def save_state(state):
-    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-    with open(STATE_FILE, "w", encoding="utf-8") as fh:
-        json.dump(state, fh)
-
-
-def window_fills(api_key):
-    data = curl_json(API + "/v1/fills", api_key)
-    fills = data.get("fills") or data.get("items") or data.get("data") or []
-    return len([f for f in fills if f.get("asset_class") == ASSET_CLASS])
-
-
-def position_qty(api_key):
-    data = curl_json(API + "/v1/positions", api_key)
-    positions = data.get("positions") or data.get("items") or data.get("data") or []
-    for pos in positions:
-        if pos.get("symbol") == SYMBOL:
-            return float(pos.get("qty") or pos.get("quantity") or 0)
-    return 0.0
-
-
-def place_clip(api_key, commit8, state, side, price):
-    state["n"] += 1
-    qty = CLIP_USD / price
-    # BTC-USD tick on predicted.gg is 0.1; cross the touch slightly so
-    # the limit is marketable, then round onto the tick.
-    limit = round(price * (1.003 if side == "buy" else 0.997), 1)
+def place_clip(api_key, commit8, counter, side, clip_usd):
+    """Place one marketable-limit clip; return True when accepted."""
+    spot = coinbase_spot()
+    qty = round(clip_usd / spot, 6)
+    if side == "buy":
+        limit_price = round(spot * (1 + THROUGH_TOUCH), 2)
+    else:
+        limit_price = round(spot * (1 - THROUGH_TOUCH), 2)
+    tag = f"mf1.{commit8}.{counter}"
     payload = {
-        "client_order_id": f"mf1.{commit8}.{state['n']}",
         "symbol": SYMBOL,
-        "asset_class": ASSET_CLASS,
         "side": side,
         "type": "limit",
         "qty": f"{qty:.6f}",
-        "limit_price": f"{limit:.2f}",
+        "limit_price": f"{limit_price:.2f}",
         "time_in_force": "gtc",
+        "asset_class": "crypto",
+        "client_order_id": tag,
     }
-    resp = curl_json(API + "/v1/orders", api_key, payload)
-    order = resp.get("order") or {}
-    log(
-        f"{side} clip n={state['n']} qty={qty:.6f} limit={limit:.2f} -> "
-        f"id={order.get('id') or order.get('order_id')} "
-        f"status={order.get('status')} raw={json.dumps(resp)[:220]}"
-    )
-    state["last_side"] = side
-    save_state(state)
-    return order
+    try:
+        result = http_json(API_BASE + "/orders", api_key=api_key,
+                           payload=payload)
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode("utf-8", "replace")[:300]
+        log(f"clip {tag} {side} HTTP {error.code}: {detail}")
+        return False
+    except Exception as error:
+        log(f"clip {tag} {side} request failed: {error}")
+        return False
+    order = result.get("order", result)
+    status = str(order.get("status", "")).lower()
+    log(f"clip {tag} {side} qty={qty:.6f} spot={spot:.2f} "
+        f"limit={limit_price:.2f} -> id={order.get('id')} "
+        f"status={status or 'unknown'}")
+    return status in ACCEPTED_STATES or bool(order.get("id"))
+
+
+def position_snapshot(api_key):
+    """One-line summary of the BTC position, or a soft failure note."""
+    try:
+        body = http_json(API_BASE + "/positions", api_key=api_key)
+        for item in body.get("items", []):
+            if item.get("symbol") == SYMBOL:
+                return (f"qty={item.get('qty')} "
+                        f"mark={item.get('mark_price')} "
+                        f"value=${item.get('market_value')} "
+                        f"uPnL=${item.get('unrealized_pnl')}")
+        return "no BTC-USD position"
+    except Exception as error:
+        return f"position check failed: {error}"
+
+
+def save_state(counter, last_side):
+    """Persist the tag counter so a restart never reuses a tag."""
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    state_path = os.path.join(repo_root, "logs", "state.json")
+    try:
+        os.makedirs(os.path.dirname(state_path), exist_ok=True)
+        with open(state_path, "w", encoding="utf-8") as state_file:
+            json.dump({"n": counter, "last_side": last_side}, state_file)
+    except OSError as error:
+        log(f"could not save state: {error}")
+
+
+def parse_until(text):
+    return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=timezone.utc)
 
 
 def main():
-    api_key = os.environ["CT_API_KEY"]
-    commit8 = os.environ["COMMIT8"]
-    until = datetime.fromisoformat(UNTIL.replace("Z", "+00:00"))
-    state = load_state()
-    log(
-        f"calm harbor start core=${CORE_USD:.0f} clip=${CLIP_USD:.0f} "
-        f"target_fills={TARGET_FILLS} until={UNTIL} commit8={commit8}"
-    )
-    while datetime.now(timezone.utc) < until:
-        fills = 0
+    api_key = os.environ.get("CT_API_KEY", "").strip()
+    commit8 = os.environ.get("COMMIT8", "").strip()
+    if not api_key or not commit8:
+        print("CT_API_KEY and COMMIT8 must be set", file=sys.stderr)
+        return 2
+    burst = int(os.environ.get("BURST_ORDERS", "0"))
+    clip_usd = float(os.environ.get("CLIP_USD", "60"))
+    interval = float(os.environ.get("INTERVAL_SEC", "3"))
+    side = os.environ.get("START_SIDE", "sell").strip().lower()
+    counter = int(os.environ.get("START_N", "1"))
+    until = parse_until(os.environ.get("UNTIL_ISO", "2026-12-23T11:30Z"))
+    heartbeat = float(os.environ.get("HEARTBEAT_SEC", "900"))
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    log(f"bot start commit8={commit8} burst={burst} clip=${clip_usd:g} "
+        f"start_side={side} start_n={counter} until={until.isoformat()}")
+    log(f"position before burst: {position_snapshot(api_key)}")
+
+    placed = accepted = 0
+    while _running and placed < burst:
+        if place_clip(api_key, commit8, counter, side, clip_usd):
+            accepted += 1
+        save_state(counter, side)
+        placed += 1
+        counter += 1
+        side = "buy" if side == "sell" else "sell"
+        if placed < burst:
+            time.sleep(interval)
+    if burst:
+        log(f"burst done: placed={placed} accepted={accepted} "
+            f"next_side={side} next_n={counter}")
+        log(f"position after burst: {position_snapshot(api_key)}")
+
+    while _running and datetime.now(timezone.utc) < until:
         try:
-            price = spot_price()
-            qty = position_qty(api_key)
-            notional = qty * price
-            fills = window_fills(api_key)
-            log(f"spot={price:.2f} qty={qty:.6f} notional=${notional:.0f} fills={fills}")
-            if fills >= TARGET_FILLS and notional >= CORE_USD * 0.7:
-                log("fill target reached; holding core on slow cadence")
-            elif notional < CORE_USD * 0.9:
-                place_clip(api_key, commit8, state, "buy", price)
-            else:
-                side = "sell" if state["last_side"] == "buy" else "buy"
-                place_clip(api_key, commit8, state, side, price)
-            save_state(state)
-        except Exception as exc:  # survive feed/API hiccups, keep racing
-            log(f"loop error: {exc}")
-        time.sleep(FAST_INTERVAL_SEC if fills < TARGET_FILLS else SLOW_INTERVAL_SEC)
-    log("deadline guard reached; exiting with core held")
+            spot = coinbase_spot(retries=2)
+        except RuntimeError as error:
+            spot = float("nan")
+            log(str(error))
+        log(f"heartbeat spot={spot:.2f} {position_snapshot(api_key)}; "
+            f"holding core, next check in {heartbeat:g}s")
+        deadline = time.time() + heartbeat
+        while _running and time.time() < deadline:
+            if datetime.now(timezone.utc) >= until:
+                break
+            time.sleep(min(5.0, max(0.1, deadline - time.time())))
+    log("bot stopping (until reached or signal received)")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())
