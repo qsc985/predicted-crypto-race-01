@@ -164,8 +164,14 @@ def save_state(counter, last_side):
 
 
 def parse_until(text):
-    return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(
-        tzinfo=timezone.utc)
+    """Parse an ISO UTC stamp, with or without the seconds field."""
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%MZ"):
+        try:
+            return datetime.strptime(text, fmt).replace(
+                tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    raise ValueError(f"unrecognized UNTIL_ISO value: {text!r}")
 
 
 def main():
